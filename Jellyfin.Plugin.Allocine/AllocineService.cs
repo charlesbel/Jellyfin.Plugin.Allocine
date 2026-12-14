@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -17,11 +18,53 @@ namespace Jellyfin.Plugin.Allocine
     /// <summary>
     /// Service to query the Allocine API using strict matching logic.
     /// </summary>
-    public sealed class AllocineService : IAllocineMappingProvider, IDisposable
+    public sealed class AllocineService : IAllocineMappingProvider, IAllocineBatchProvider, IDisposable
     {
         private const string Token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJpYXQiOjE2NzU0NDA1MzcsImV4cCI6MTgzMzU4MDc5OSwidXNlcm5hbWUiOiJhbm9ueW1vdXMiLCJhcHBsaWNhdGlvbl9uYW1lIjoibW9iaWxlIiwidXVpZCI6ImUwZDMxOGYzLTM0ZjAtNGVkZS05OTg0LWY4NTJiYzk0MDZjMSIsInNjb3BlIjpudWxsfQ.fsZIpQa1L6uhs7qohqOXs6PkV2Jxyz-3vWB7y6_FtqaNtjwkJkZA-vmh1FLVTnS65pWKuwy7bN_RuCq-a7R7TWCtIGE0AEAvsHX4fR0hg8u5n-6qqdmVbMk3iqskwOiuybJnqjBOUHsxsRF2pPQ9KJcvxRCfWOHoBY8qGMbxehEqOe20H-i58fQfW1P7amxoo08w0n9Mq_VxJx5Aa0rH5IHy_OEmaMQcCT7ICWD6wSxM34FyZt_IMh-EMdbuX7ML9t3YHi8f7Fu76RKFDPE3l2QFQ48X2S6hrG5k3_cw6t-JwmxicPK1-EENsEk42nja00-YO-Wk7bfPhZ1BT4VtKP48gLvb8pcFitqpTrCTjacJOMrIWvmzTLK1uUW39Ygjv8yhi9TzDfib1a6EwSChZJ8WzCpucliJW6VVDweNQ0B0CHHlDyopUgVjokHaOdQjz_zV058ZL-kK5Cg4ngfehAJMmg0d6zU6EezsKueJRUGENn6105ymW4HC2ZEN_ANbqMHIcM1dJ2lrbkNgJ8G0xGeW_LZq-d8YF2yHHd6ZwmovtSR9QJ99ZlIBX8jF60GnthkXgukQ5tu9dXcCrV6PzBb3eP5NJoUo-t4tiwgINNEyjmQT11U_mgwHGI36p-RBw7Cx_fScq4cGO2z3X5bRF508uf2nxxf_Adi7vnvwxpA";
         private const string GraphUrl = "https://graph.allocine.fr/v1/mobile/";
         private const string MobileUserAgent = "androidapp/9.10.18";
+        private const string WikidataUserAgent = "Jellyfin.Plugin.Allocine/0.7.0 (+https://github.com/charlesbel/Jellyfin.Plugin.Allocine)";
+        private const string WikidataSparqlUrl = "https://query.wikidata.org/sparql";
+        private const string InstanceOfProperty = "P31";
+        private const string ImdbProperty = "P345";
+        private const string TmdbMovieProperty = "P4947";
+        private const string TmdbSeriesProperty = "P4983";
+        private const string AllocineMovieProperty = "P1265";
+        private const string AllocineSeriesProperty = "P1267";
+        private const int MaxSearchHitsPerLookup = 10;
+
+        /// <summary>
+        /// Wikidata identifiers resolved by one SPARQL request. Two per media at most, so one request
+        /// covers a 50-item refresh chunk while staying far below the endpoint's limits.
+        /// </summary>
+        internal const int WikidataLookupBatchSize = 100;
+
+        /// <summary>
+        /// Movies fetched by one aliased GraphQL request.
+        /// </summary>
+        internal const int MovieRatingsBatchSize = 50;
+
+        private const string MovieRatingsSelection = @"stats {
+                  userRating { score(base: 5) }
+                  pressReview { score(base: 5) }
+                }
+                flags {
+                  isIncontestable
+                  isClubApproved
+                  isLesIndes
+                }";
+
+        private static readonly TimeSpan PrefetchLifetime = TimeSpan.FromMinutes(30);
+        private static readonly string[] WikidataFactProperties =
+        [
+            InstanceOfProperty,
+            ImdbProperty,
+            TmdbMovieProperty,
+            TmdbSeriesProperty,
+            AllocineMovieProperty,
+            AllocineSeriesProperty,
+        ];
+
         private static readonly CompositeFormat SearchUrlFormat = CompositeFormat.Parse("https://www.allocine.fr/_/autocomplete/{0}");
         private static readonly CompositeFormat WikidataSearchUrlFormat = CompositeFormat.Parse("https://www.wikidata.org/w/api.php?action=query&list=search&srnamespace=0&format=json&srsearch={0}");
         private static readonly CompositeFormat WikidataEntityUrlFormat = CompositeFormat.Parse("https://www.wikidata.org/wiki/Special:EntityData/{0}.json");
@@ -36,7 +79,11 @@ namespace Jellyfin.Plugin.Allocine
         private readonly ILogger<AllocineService> _logger;
         private readonly SemaphoreSlim _wikidataGate = new(1, 1);
         private readonly TimeSpan _wikidataPacing;
+        private readonly TimeProvider _timeProvider = TimeProvider.System;
+        private readonly ConcurrentDictionary<string, PrefetchedLookup> _prefetchedLookups = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, PrefetchedMovieRatings> _prefetchedMovieRatings = new(StringComparer.Ordinal);
         private DateTimeOffset _nextWikidataRequestAt = DateTimeOffset.MinValue;
+        private long _remoteRequestCount;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="AllocineService"/> class.
@@ -58,10 +105,13 @@ namespace Jellyfin.Plugin.Allocine
             TimeSpan wikidataPacing)
         {
             _httpClient = httpClient;
-            _authTokenProvider = new AllocineAuthTokenProvider(_httpClient);
+            _authTokenProvider = new AllocineAuthTokenProvider(SendRemoteAsync);
             _logger = logger;
             _wikidataPacing = wikidataPacing;
         }
+
+        /// <inheritdoc />
+        public long RemoteRequestCount => Interlocked.Read(ref _remoteRequestCount);
 
         /// <summary>
         /// Gets the ratings for a specific movie title and year.
@@ -239,6 +289,112 @@ namespace Jellyfin.Plugin.Allocine
         }
 
         /// <inheritdoc />
+        public async Task PrefetchIdentitiesAsync(
+            IReadOnlyCollection<AllocineRatingsRequest> requests,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(requests);
+            PruneExpiredPrefetches();
+            var pending = new List<(string Property, string Value)>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (AllocineRatingsRequest request in requests)
+            {
+                bool isSeries = request.MediaType.Equals("Series", StringComparison.OrdinalIgnoreCase);
+                if (!TryBuildIdentifiers(request.ImdbId, request.TmdbId, isSeries, out List<(string Property, string Value)> identifiers))
+                {
+                    continue;
+                }
+
+                foreach ((string property, string value) in identifiers)
+                {
+                    if (seen.Add(LookupKey(property, value)) && !TryGetPrefetchedLookup(property, value, out _))
+                    {
+                        pending.Add((property, value));
+                    }
+                }
+            }
+
+            foreach ((string Property, string Value)[] chunk in pending.Chunk(WikidataLookupBatchSize))
+            {
+                await PrefetchWikidataChunkAsync(chunk, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (pending.Count > 0 && _logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(
+                    "[Allocine] Prefetched {Count} Wikidata identifiers in {Requests} request(s).",
+                    pending.Count,
+                    (pending.Count + WikidataLookupBatchSize - 1) / WikidataLookupBatchSize);
+            }
+        }
+
+        /// <inheritdoc />
+        public async Task PrefetchRatingsAsync(
+            IReadOnlyCollection<AllocineRatingsRequest> requests,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(requests);
+            PruneExpiredPrefetches();
+            string[] movieIds = requests
+                .Where(request => request.MediaType.Equals("Movie", StringComparison.OrdinalIgnoreCase)
+                    && AllocineProviderNames.IsValidId(request.AllocineId))
+                .Select(request => request.AllocineId!)
+                .Distinct(StringComparer.Ordinal)
+                .Where(id => !_prefetchedMovieRatings.ContainsKey(id))
+                .ToArray();
+            foreach (string[] chunk in movieIds.Chunk(MovieRatingsBatchSize))
+            {
+                try
+                {
+                    await PrefetchMovieRatingsChunkAsync(chunk, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "[Allocine] Bulk GraphQL ratings failed; falling back to per-item requests.");
+                }
+            }
+        }
+
+        /// <inheritdoc />
+        public AllocineResolvedIdentity? TryResolvePrefetchedIdentity(AllocineRatingsRequest request)
+        {
+            ArgumentNullException.ThrowIfNull(request);
+            bool isSeries = request.MediaType.Equals("Series", StringComparison.OrdinalIgnoreCase);
+            if (!TryBuildIdentifiers(request.ImdbId, request.TmdbId, isSeries, out List<(string Property, string Value)> identifiers))
+            {
+                return new AllocineResolvedIdentity(null, AllocineResolutionSource.None, true);
+            }
+
+            if (identifiers.Count == 0)
+            {
+                return null;
+            }
+
+            var lookups = new List<WikidataLookup>(identifiers.Count);
+            foreach ((string property, string value) in identifiers)
+            {
+                if (!TryGetPrefetchedLookup(property, value, out WikidataLookup? lookup))
+                {
+                    return null;
+                }
+
+                lookups.Add(lookup!);
+            }
+
+            IdResolution resolution = EvaluateWikidataLookups(identifiers, lookups, isSeries);
+            return resolution.IsConflict
+                ? new AllocineResolvedIdentity(null, AllocineResolutionSource.None, true)
+                : new AllocineResolvedIdentity(
+                    resolution.Id,
+                    resolution.Id == null ? AllocineResolutionSource.None : AllocineResolutionSource.ExactIdentifiers,
+                    false);
+        }
+
+        /// <inheritdoc />
         public void Dispose()
         {
             _authTokenProvider.Dispose();
@@ -246,8 +402,23 @@ namespace Jellyfin.Plugin.Allocine
             _wikidataGate.Dispose();
         }
 
-        private async Task<HttpResponseMessage> SendWikidataGetAsync(
+        private Task<HttpResponseMessage> SendRemoteAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _remoteRequestCount);
+            return _httpClient.SendAsync(request, cancellationToken);
+        }
+
+        private Task<HttpResponseMessage> SendWikidataGetAsync(
             string url,
+            CancellationToken cancellationToken)
+        {
+            return SendWikidataAsync(() => new HttpRequestMessage(HttpMethod.Get, url), cancellationToken);
+        }
+
+        private async Task<HttpResponseMessage> SendWikidataAsync(
+            Func<HttpRequestMessage> createRequest,
             CancellationToken cancellationToken)
         {
             await _wikidataGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -262,9 +433,9 @@ namespace Jellyfin.Plugin.Allocine
                     }
 
                     _nextWikidataRequestAt = DateTimeOffset.UtcNow + _wikidataPacing;
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    request.Headers.UserAgent.ParseAdd("Jellyfin.Plugin.Allocine/0.6.2 (+https://github.com/charlesbel/Jellyfin.Plugin.Allocine)");
-                    HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                    using HttpRequestMessage request = createRequest();
+                    request.Headers.UserAgent.ParseAdd(WikidataUserAgent);
+                    HttpResponseMessage response = await SendRemoteAsync(request, cancellationToken).ConfigureAwait(false);
                     if (response.StatusCode != HttpStatusCode.TooManyRequests || attempt >= 1)
                     {
                         return response;
@@ -302,106 +473,144 @@ namespace Jellyfin.Plugin.Allocine
             bool isSeries,
             CancellationToken cancellationToken)
         {
-            var identifiers = new List<(string Property, string Value)>();
-            var resolvedIds = new HashSet<string>(StringComparer.Ordinal);
-            var candidates = new List<(string AllocineId, HashSet<string> InstanceOf)>();
-            var queryCompleteness = new List<bool>();
-            bool rejectedConflictingClaim = false;
+            if (!TryBuildIdentifiers(imdbId, tmdbId, isSeries, out List<(string Property, string Value)> identifiers))
+            {
+                return new IdResolution(null, true);
+            }
+
+            var lookups = new List<WikidataLookup>(identifiers.Count);
+            foreach ((string property, string value) in identifiers)
+            {
+                lookups.Add(TryGetPrefetchedLookup(property, value, out WikidataLookup? prefetched)
+                    ? prefetched!
+                    : await FetchWikidataLookupAsync(property, value, cancellationToken).ConfigureAwait(false));
+            }
+
+            return EvaluateWikidataLookups(identifiers, lookups, isSeries);
+        }
+
+        private static bool TryBuildIdentifiers(
+            string? imdbId,
+            string? tmdbId,
+            bool isSeries,
+            out List<(string Property, string Value)> identifiers)
+        {
+            identifiers = [];
             bool imdbSupplied = !string.IsNullOrWhiteSpace(imdbId);
             bool tmdbSupplied = !string.IsNullOrWhiteSpace(tmdbId);
             if (imdbSupplied && !Regex.IsMatch(imdbId!, "^tt[0-9]{7,9}$", RegexOptions.CultureInvariant))
             {
-                return new IdResolution(null, true);
+                return false;
             }
 
             if (tmdbSupplied && !Regex.IsMatch(tmdbId!, "^[1-9][0-9]{0,9}$", RegexOptions.CultureInvariant))
             {
-                return new IdResolution(null, true);
+                return false;
             }
 
             if (imdbSupplied)
             {
-                identifiers.Add(("P345", imdbId!));
+                identifiers.Add((ImdbProperty, imdbId!));
             }
 
             if (tmdbSupplied)
             {
-                identifiers.Add((isSeries ? "P4983" : "P4947", tmdbId!));
+                identifiers.Add((isSeries ? TmdbSeriesProperty : TmdbMovieProperty, tmdbId!));
             }
 
-            foreach ((string property, string value) in identifiers)
-            {
-                var currentQueryIds = new HashSet<string>(StringComparer.Ordinal);
-                bool currentQueryComplete = true;
-                try
-                {
-                    string searchExpression = $"haswbstatement:{property}={value}";
-                    string searchUrl = string.Format(
-                        CultureInfo.InvariantCulture,
-                        WikidataSearchUrlFormat,
-                        Uri.EscapeDataString(searchExpression));
-                    using HttpResponseMessage searchResponse = await SendWikidataGetAsync(searchUrl, cancellationToken).ConfigureAwait(false);
-                    searchResponse.EnsureSuccessStatusCode();
-                    JsonNode? searchData = JsonNode.Parse(await searchResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
-                    if (searchData?["continue"] != null)
-                    {
-                        currentQueryComplete = false;
-                    }
+            return true;
+        }
 
-                    JsonArray? searchResults = searchData?["query"]?["search"]?.AsArray();
-                    if (searchResults == null)
+        /// <summary>
+        /// Looks up one external identifier the way the per-item path always did: a CirrusSearch
+        /// statement search, then every matching entity.
+        /// </summary>
+        private async Task<WikidataLookup> FetchWikidataLookupAsync(
+            string property,
+            string value,
+            CancellationToken cancellationToken)
+        {
+            var entities = new List<WikidataEntity>();
+            try
+            {
+                string searchExpression = $"haswbstatement:{property}={value}";
+                string searchUrl = string.Format(
+                    CultureInfo.InvariantCulture,
+                    WikidataSearchUrlFormat,
+                    Uri.EscapeDataString(searchExpression));
+                using HttpResponseMessage searchResponse = await SendWikidataGetAsync(searchUrl, cancellationToken).ConfigureAwait(false);
+                searchResponse.EnsureSuccessStatusCode();
+                JsonNode? searchData = JsonNode.Parse(await searchResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+                bool complete = searchData?["continue"] == null;
+                JsonArray? searchResults = searchData?["query"]?["search"]?.AsArray();
+                if (searchResults == null)
+                {
+                    return new WikidataLookup(true, entities);
+                }
+
+                foreach (JsonNode? result in searchResults)
+                {
+                    string entityId = result?["title"]?.ToString() ?? string.Empty;
+                    if (!Regex.IsMatch(entityId, "^Q[1-9][0-9]*$", RegexOptions.CultureInvariant))
                     {
                         continue;
                     }
 
-                    foreach (JsonNode? result in searchResults)
+                    string entityUrl = string.Format(CultureInfo.InvariantCulture, WikidataEntityUrlFormat, entityId);
+                    using HttpResponseMessage entityResponse = await SendWikidataGetAsync(entityUrl, cancellationToken).ConfigureAwait(false);
+                    entityResponse.EnsureSuccessStatusCode();
+                    JsonNode? entityData = JsonNode.Parse(await entityResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+                    entities.Add(new WikidataEntity(entityId, ClaimsFromEntityJson(entityData?["entities"]?[entityId]?["claims"])));
+                }
+
+                return new WikidataLookup(complete, entities);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Allocine] Exact identifier resolution failed for {Property}; trying the next safe strategy.", property);
+                return new WikidataLookup(false, entities);
+            }
+        }
+
+        private IdResolution EvaluateWikidataLookups(
+            List<(string Property, string Value)> identifiers,
+            IReadOnlyList<WikidataLookup> lookups,
+            bool isSeries)
+        {
+            var resolvedIds = new HashSet<string>(StringComparer.Ordinal);
+            var candidates = new List<(string AllocineId, HashSet<string> InstanceOf)>();
+            bool rejectedConflictingClaim = false;
+            string allocineProperty = isSeries ? AllocineSeriesProperty : AllocineMovieProperty;
+            for (int index = 0; index < identifiers.Count; index++)
+            {
+                WikidataLookup lookup = lookups[index];
+                if (!lookup.IsComplete)
+                {
+                    return new IdResolution(null, false, true);
+                }
+
+                foreach (WikidataEntity entity in lookup.Entities)
+                {
+                    if (!EntityMatchesSearchIdentifier(entity.Claims, identifiers, identifiers[index].Property, out bool conflictingClaim))
                     {
-                        string entityId = result?["title"]?.ToString() ?? string.Empty;
-                        if (!Regex.IsMatch(entityId, "^Q[1-9][0-9]*$", RegexOptions.CultureInvariant))
-                        {
-                            continue;
-                        }
+                        rejectedConflictingClaim |= conflictingClaim;
+                        continue;
+                    }
 
-                        string entityUrl = string.Format(CultureInfo.InvariantCulture, WikidataEntityUrlFormat, entityId);
-                        using HttpResponseMessage entityResponse = await SendWikidataGetAsync(entityUrl, cancellationToken).ConfigureAwait(false);
-                        entityResponse.EnsureSuccessStatusCode();
-                        JsonNode? entityData = JsonNode.Parse(await entityResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
-                        JsonNode? claims = entityData?["entities"]?[entityId]?["claims"];
-                        if (!EntityMatchesSearchIdentifier(claims, identifiers, property, out bool conflictingClaim))
+                    var instanceOf = new HashSet<string>(ClaimEntityIds(entity.Claims, InstanceOfProperty), StringComparer.Ordinal);
+                    foreach (string allocineId in ClaimValues(entity.Claims, allocineProperty))
+                    {
+                        if (Regex.IsMatch(allocineId, "^[1-9][0-9]{0,11}$", RegexOptions.CultureInvariant))
                         {
-                            rejectedConflictingClaim |= conflictingClaim;
-                            continue;
-                        }
-
-                        string allocineProperty = isSeries ? "P1267" : "P1265";
-                        var instanceOf = new HashSet<string>(ClaimEntityIds(claims, "P31"), StringComparer.Ordinal);
-                        foreach (string allocineId in ClaimValues(claims, allocineProperty))
-                        {
-                            if (Regex.IsMatch(allocineId, "^[1-9][0-9]{0,11}$", RegexOptions.CultureInvariant))
-                            {
-                                currentQueryIds.Add(allocineId);
-                                candidates.Add((allocineId, instanceOf));
-                            }
+                            resolvedIds.Add(allocineId);
+                            candidates.Add((allocineId, instanceOf));
                         }
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    currentQueryComplete = false;
-                    _logger.LogWarning(ex, "[Allocine] Exact identifier resolution failed for {Property}; trying the next safe strategy.", property);
-                }
-
-                queryCompleteness.Add(currentQueryComplete);
-                resolvedIds.UnionWith(currentQueryIds);
-            }
-
-            if (queryCompleteness.Any(isComplete => !isComplete))
-            {
-                return new IdResolution(null, false, true);
             }
 
             if (resolvedIds.Count > 1)
@@ -423,6 +632,188 @@ namespace Jellyfin.Plugin.Allocine
             }
 
             return new IdResolution(exactId, false);
+        }
+
+        private bool TryGetPrefetchedLookup(string property, string value, out WikidataLookup? lookup)
+        {
+            lookup = null;
+            string key = LookupKey(property, value);
+            if (!_prefetchedLookups.TryGetValue(key, out PrefetchedLookup? prefetched))
+            {
+                return false;
+            }
+
+            if (prefetched.ExpiresAt <= _timeProvider.GetUtcNow())
+            {
+                _prefetchedLookups.TryRemove(key, out _);
+                return false;
+            }
+
+            lookup = new WikidataLookup(true, prefetched.Entities);
+            return true;
+        }
+
+        private async Task PrefetchWikidataChunkAsync(
+            IReadOnlyList<(string Property, string Value)> lookups,
+            CancellationToken cancellationToken)
+        {
+            string query = BuildWikidataBatchQuery(lookups);
+            var byLookup = new Dictionary<string, Dictionary<string, WikidataEntity>>(StringComparer.Ordinal);
+            foreach ((string property, string value) in lookups)
+            {
+                byLookup[LookupKey(property, value)] = new Dictionary<string, WikidataEntity>(StringComparer.Ordinal);
+            }
+
+            try
+            {
+                using HttpResponseMessage response = await SendWikidataAsync(
+                    () =>
+                    {
+                        var request = new HttpRequestMessage(HttpMethod.Post, WikidataSparqlUrl)
+                        {
+                            Content = new FormUrlEncodedContent([new KeyValuePair<string, string>("query", query)]),
+                        };
+                        request.Headers.Accept.ParseAdd("application/sparql-results+json");
+                        return request;
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                JsonNode? data = JsonNode.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+                if (data?["results"]?["bindings"] is not JsonArray bindings)
+                {
+                    _logger.LogWarning("[Allocine] Bulk Wikidata lookup returned no result set; falling back to per-item lookups.");
+                    return;
+                }
+
+                foreach (JsonNode? binding in bindings)
+                {
+                    string lookupProperty = binding?["lookupProp"]?["value"]?.ToString() ?? string.Empty;
+                    string lookupValue = binding?["lookupValue"]?["value"]?.ToString() ?? string.Empty;
+                    string property = binding?["prop"]?["value"]?.ToString() ?? string.Empty;
+                    string entityId = EntityIdFromUri(binding?["item"]?["value"]?.ToString());
+                    if (!byLookup.TryGetValue(LookupKey(lookupProperty, lookupValue), out Dictionary<string, WikidataEntity>? entities)
+                        || !Regex.IsMatch(entityId, "^Q[1-9][0-9]*$", RegexOptions.CultureInvariant)
+                        || Array.IndexOf(WikidataFactProperties, property) < 0)
+                    {
+                        continue;
+                    }
+
+                    if (!entities.TryGetValue(entityId, out WikidataEntity? entity))
+                    {
+                        entity = new WikidataEntity(entityId, new Dictionary<string, List<string?>>(StringComparer.Ordinal));
+                        entities[entityId] = entity;
+                    }
+
+                    if (!entity.Claims.TryGetValue(property, out List<string?>? values))
+                    {
+                        values = [];
+                        entity.Claims[property] = values;
+                    }
+
+                    JsonNode? valueNode = binding?["value"];
+                    if (valueNode != null)
+                    {
+                        string? value = valueNode["type"]?.ToString() == "uri"
+                            ? EntityIdFromUri(valueNode["value"]?.ToString())
+                            : valueNode["value"]?.ToString();
+                        if (!values.Contains(value))
+                        {
+                            values.Add(value);
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Allocine] Bulk Wikidata lookup failed; falling back to per-item lookups.");
+                return;
+            }
+
+            DateTimeOffset expiresAt = _timeProvider.GetUtcNow() + PrefetchLifetime;
+            foreach ((string key, Dictionary<string, WikidataEntity> entities) in byLookup)
+            {
+                // The per-item search reads one page of ten hits and treats more as incomplete; keep
+                // such rare identifiers on that path instead of widening what counts as an answer.
+                if (entities.Count <= MaxSearchHitsPerLookup)
+                {
+                    _prefetchedLookups[key] = new PrefetchedLookup([.. entities.Values], expiresAt);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Builds one SPARQL query that finds the items holding any of the identifiers through a
+        /// non-deprecated statement (what CirrusSearch's <c>haswbstatement</c> indexes) and returns
+        /// every value, of any rank, of the claims the per-item path reads. The lookup property is a
+        /// <c>VALUES</c> column rather than a <c>BIND</c>: with a <c>BIND</c> in the union, the query
+        /// service plans the claim join first and times out.
+        /// </summary>
+        /// <param name="lookups">The validated property/value pairs to resolve.</param>
+        /// <returns>The SPARQL query text.</returns>
+        internal static string BuildWikidataBatchQuery(IReadOnlyList<(string Property, string Value)> lookups)
+        {
+            var query = new StringBuilder("SELECT ?lookupProp ?lookupValue ?item ?prop ?value WHERE {\n");
+            bool first = true;
+            foreach (IGrouping<string, (string Property, string Value)> group in lookups.GroupBy(lookup => lookup.Property, StringComparer.Ordinal))
+            {
+                if (!first)
+                {
+                    query.Append("  UNION\n");
+                }
+
+                first = false;
+                query.Append("  { VALUES (?lookupProp ?lookupValue) {");
+                foreach ((string property, string value) in group)
+                {
+                    query.Append(CultureInfo.InvariantCulture, $" (\"{property}\" \"{value}\")");
+                }
+
+                query.Append(CultureInfo.InvariantCulture, $" }}\n    ?item p:{group.Key} ?lookup . ?lookup ps:{group.Key} ?lookupValue .\n");
+                query.Append("    ?lookup wikibase:rank ?lookupRank . FILTER(?lookupRank != wikibase:DeprecatedRank) }\n");
+            }
+
+            query.Append("  VALUES (?prop ?claim ?statementValue) {");
+            foreach (string property in WikidataFactProperties)
+            {
+                query.Append(CultureInfo.InvariantCulture, $" (\"{property}\" p:{property} ps:{property})");
+            }
+
+            query.Append(" }\n  ?item ?claim ?statement .\n  OPTIONAL { ?statement ?statementValue ?value . }\n}");
+            return query.ToString();
+        }
+
+        private static string EntityIdFromUri(string? uri)
+        {
+            const string EntityPrefix = "http://www.wikidata.org/entity/";
+            return uri != null && uri.StartsWith(EntityPrefix, StringComparison.Ordinal)
+                ? uri[EntityPrefix.Length..]
+                : uri ?? string.Empty;
+        }
+
+        private static string LookupKey(string property, string value) => string.Concat(property, "=", value);
+
+        private void PruneExpiredPrefetches()
+        {
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            foreach (KeyValuePair<string, PrefetchedLookup> entry in _prefetchedLookups)
+            {
+                if (entry.Value.ExpiresAt <= now)
+                {
+                    _prefetchedLookups.TryRemove(entry.Key, out _);
+                }
+            }
+
+            foreach (KeyValuePair<string, PrefetchedMovieRatings> entry in _prefetchedMovieRatings)
+            {
+                if (entry.Value.ExpiresAt <= now)
+                {
+                    _prefetchedMovieRatings.TryRemove(entry.Key, out _);
+                }
+            }
         }
 
         private async Task<string?> SearchMedia(
@@ -473,7 +864,7 @@ namespace Jellyfin.Plugin.Allocine
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd(MobileUserAgent);
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using HttpResponseMessage response = await SendRemoteAsync(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
             var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -540,6 +931,12 @@ namespace Jellyfin.Plugin.Allocine
 
         private async Task<Dictionary<string, string>?> GetMovieStats(string movieId, CancellationToken cancellationToken)
         {
+            if (TryTakePrefetchedMovieRatings(movieId, out Dictionary<string, string>? prefetched))
+            {
+                // A bulk answer without ratings is the same outcome as a per-item GraphQL miss.
+                return prefetched ?? await GetStatsFromPublicPage(movieId, false, cancellationToken).ConfigureAwait(false);
+            }
+
             try
             {
                 Dictionary<string, string>? graphRatings = await GetMovieStatsFromGraphQl(movieId, cancellationToken).ConfigureAwait(false);
@@ -564,31 +961,108 @@ namespace Jellyfin.Plugin.Allocine
             string movieId,
             CancellationToken cancellationToken)
         {
-            var rawId = $"Movie:{movieId}";
-            var encodedId = Convert.ToBase64String(Encoding.UTF8.GetBytes(rawId));
-            var query = @"query MovieMini($id: String) {
-              movie(id: $id) {
-                stats {
-                  userRating { score(base: 5) }
-                  pressReview { score(base: 5) }
-                }
-                flags {
-                  isIncontestable
-                  isClub300Approved
-                  isClubApproved
-                  isIndelible
-                  isIndependent
-                  isLesIndes
-                  isClubScream
-                }
-              }
-            }";
+            string query = "query MovieMini($id: String) {\n  movie(id: $id) {\n                "
+                + MovieRatingsSelection
+                + "\n  }\n}";
             var payload = new
             {
                 query,
-                variables = new { id = encodedId }
+                variables = new Dictionary<string, string>(StringComparer.Ordinal) { ["id"] = EncodeMovieId(movieId) },
             };
 
+            JsonNode? node = await PostGraphQlAsync(payload, cancellationToken).ConfigureAwait(false);
+            if (node == null)
+            {
+                return null;
+            }
+
+            Dictionary<string, string> result = ParseGraphQlMovie(node["data"]?["movie"]);
+            return result.Count == 0 ? null : result;
+        }
+
+        private async Task PrefetchMovieRatingsChunkAsync(
+            string[] movieIds,
+            CancellationToken cancellationToken)
+        {
+            var query = new StringBuilder("query MovieRatingsBatch(");
+            var variables = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int index = 0; index < movieIds.Length; index++)
+            {
+                query.Append(index == 0 ? string.Empty : ", ").Append(CultureInfo.InvariantCulture, $"$id{index}: String");
+                variables[string.Create(CultureInfo.InvariantCulture, $"id{index}")] = EncodeMovieId(movieIds[index]);
+            }
+
+            query.Append(") {\n");
+            for (int index = 0; index < movieIds.Length; index++)
+            {
+                query.Append(CultureInfo.InvariantCulture, $"  m{index}: movie(id: $id{index}) {{\n                ")
+                    .Append(MovieRatingsSelection)
+                    .Append("\n  }\n");
+            }
+
+            query.Append('}');
+            JsonNode? node = await PostGraphQlAsync(new { query = query.ToString(), variables }, cancellationToken).ConfigureAwait(false);
+            if (node?["data"] is not JsonObject data)
+            {
+                _logger.LogWarning("[Allocine] Bulk GraphQL ratings returned no data; falling back to per-item requests.");
+                return;
+            }
+
+            var erroredAliases = new HashSet<string>(StringComparer.Ordinal);
+            if (node["errors"] is JsonArray errors)
+            {
+                foreach (JsonNode? error in errors)
+                {
+                    if (error?["path"] is JsonArray path && path.Count > 0)
+                    {
+                        erroredAliases.Add(path[0]?.ToString() ?? string.Empty);
+                    }
+                }
+            }
+
+            DateTimeOffset expiresAt = _timeProvider.GetUtcNow() + PrefetchLifetime;
+            for (int index = 0; index < movieIds.Length; index++)
+            {
+                string alias = string.Create(CultureInfo.InvariantCulture, $"m{index}");
+                if (erroredAliases.Contains(alias) || !data.ContainsKey(alias))
+                {
+                    continue;
+                }
+
+                Dictionary<string, string> ratings = ParseGraphQlMovie(data[alias]);
+                _prefetchedMovieRatings[movieIds[index]] = new PrefetchedMovieRatings(
+                    ratings.Count == 0 ? null : ratings,
+                    expiresAt);
+            }
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("[Allocine] Prefetched GraphQL ratings for {Count} movies in one request.", movieIds.Length);
+            }
+        }
+
+        private bool TryTakePrefetchedMovieRatings(string movieId, out Dictionary<string, string>? ratings)
+        {
+            ratings = null;
+            if (!_prefetchedMovieRatings.TryRemove(movieId, out PrefetchedMovieRatings? prefetched)
+                || prefetched.ExpiresAt <= _timeProvider.GetUtcNow())
+            {
+                return false;
+            }
+
+            ratings = prefetched.Ratings == null
+                ? null
+                : new Dictionary<string, string>(prefetched.Ratings, StringComparer.Ordinal);
+            return true;
+        }
+
+        /// <summary>
+        /// Posts one GraphQL document, renewing the anonymous FCM token once when AlloCiné rejects it.
+        /// </summary>
+        /// <returns>The parsed response, or <see langword="null"/> after an HTTP failure.</returns>
+        private async Task<JsonNode?> PostGraphQlAsync(object payload, CancellationToken cancellationToken)
+        {
+            string body = JsonSerializer.Serialize(payload);
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 string authToken = await _authTokenProvider
@@ -598,9 +1072,9 @@ namespace Jellyfin.Plugin.Allocine
                 request.Headers.UserAgent.ParseAdd(MobileUserAgent);
                 request.Headers.Add("Authorization", $"Bearer {Token}");
                 request.Headers.Add("AC-Auth-Token", authToken);
-                request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                request.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
-                using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                using HttpResponseMessage response = await SendRemoteAsync(request, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     _logger.LogWarning(
@@ -616,16 +1090,21 @@ namespace Jellyfin.Plugin.Allocine
                 }
 
                 string json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                Dictionary<string, string> result = ParseGraphQlRatings(json, out bool authenticationError);
-                if (attempt == 0 && authenticationError)
+                JsonNode? node = JsonNode.Parse(json);
+                if (attempt == 0 && HasAuthenticationError(node))
                 {
                     continue;
                 }
 
-                return result.Count == 0 ? null : result;
+                return node;
             }
 
             return null;
+        }
+
+        private static string EncodeMovieId(string movieId)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes($"Movie:{movieId}"));
         }
 
         private async Task<Dictionary<string, string>?> GetStatsFromPublicPage(
@@ -643,7 +1122,7 @@ namespace Jellyfin.Plugin.Allocine
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd(MobileUserAgent);
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using HttpResponseMessage response = await SendRemoteAsync(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             string html = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             Dictionary<string, string>? ratings = AllocineRatingsParser.Parse(html);
@@ -655,35 +1134,38 @@ namespace Jellyfin.Plugin.Allocine
             return ratings;
         }
 
-        private static Dictionary<string, string> ParseGraphQlRatings(string json, out bool authenticationError)
+        /// <summary>
+        /// Maps one GraphQL movie to the plugin's rating keys. <c>MovieFlags</c> exposes
+        /// <c>isIncontestable</c> (Classiques), <c>isClubApproved</c> (a JSON object whose
+        /// <c>club300</c> key is Le club Aime) and <c>isLesIndes</c>. AlloCiné's pages never show the
+        /// Les Indés pill next to the Classiques one, so a classic is not reported as Les Indés.
+        /// </summary>
+        private static Dictionary<string, string> ParseGraphQlMovie(JsonNode? movie)
         {
-            var node = JsonNode.Parse(json);
-            var movie = node?["data"]?["movie"];
-            var stats = movie?["stats"];
-            var flags = movie?["flags"];
             var result = new Dictionary<string, string>(StringComparer.Ordinal);
-            authenticationError = HasAuthenticationError(node);
-
-            if (stats?["pressReview"]?["score"] != null)
+            if (movie is not JsonObject)
             {
-                result["presse"] = stats["pressReview"]!["score"]!.ToString();
+                return result;
             }
 
-            if (stats?["userRating"]?["score"] != null)
+            JsonNode? stats = movie["stats"];
+            JsonNode? flags = movie["flags"];
+            if (stats?["pressReview"]?["score"] is JsonNode press)
             {
-                result["public"] = stats["userRating"]!["score"]!.ToString();
+                result["presse"] = press.ToString();
             }
 
+            if (stats?["userRating"]?["score"] is JsonNode user)
+            {
+                result["public"] = user.ToString();
+            }
+
+            JsonObject? clubApproved = flags?["isClubApproved"] as JsonObject;
             bool classiques = IsJsonTrue(flags?["isIncontestable"]);
-            bool clubAime = IsJsonTrue(flags?["isClub300Approved"])
-                || IsJsonTrue(flags?["isClubApproved"])
-                || IsJsonTrue(flags?["isClubApproved"]?["club300"]);
-            bool lesIndes = IsJsonTrue(flags?["isIndelible"])
-                || IsJsonTrue(flags?["isIndependent"])
-                || IsJsonTrue(flags?["isLesIndes"]);
-            bool clubScream = IsJsonTrue(flags?["isClubScream"])
-                || IsJsonTrue(flags?["isClubApproved"]?["scream"])
-                || IsJsonTrue(flags?["isClubApproved"]?["clubScream"]);
+            bool clubAime = IsJsonTrue(clubApproved?["club300"]);
+            bool lesIndes = !classiques && IsJsonTrue(flags?["isLesIndes"]);
+            bool clubScream = clubApproved?.Any(entry =>
+                entry.Key.Contains("scream", StringComparison.OrdinalIgnoreCase) && IsJsonTrue(entry.Value)) == true;
             if (result.Count == 0 && !classiques && !clubAime && !lesIndes && !clubScream)
             {
                 return result;
@@ -736,20 +1218,37 @@ namespace Jellyfin.Plugin.Allocine
                 || statusCode == HttpStatusCode.Forbidden;
         }
 
-        private static bool ClaimContains(JsonNode? claims, string property, string expectedValue)
+        private static Dictionary<string, List<string?>> ClaimsFromEntityJson(JsonNode? claims)
         {
-            if (claims?[property] is not JsonArray values)
+            var result = new Dictionary<string, List<string?>>(StringComparer.Ordinal);
+            foreach (string property in WikidataFactProperties)
             {
-                return false;
+                if (claims?[property] is not JsonArray values)
+                {
+                    continue;
+                }
+
+                var converted = new List<string?>(values.Count);
+                foreach (JsonNode? value in values)
+                {
+                    JsonNode? dataValue = value?["mainsnak"]?["datavalue"]?["value"];
+                    converted.Add(dataValue is JsonObject entity ? entity["id"]?.ToString() : dataValue?.ToString());
+                }
+
+                result[property] = converted;
             }
 
-            return values.Any(value => expectedValue.Equals(
-                value?["mainsnak"]?["datavalue"]?["value"]?.ToString(),
-                StringComparison.Ordinal));
+            return result;
+        }
+
+        private static bool ClaimContains(Dictionary<string, List<string?>> claims, string property, string expectedValue)
+        {
+            return claims.TryGetValue(property, out List<string?>? values)
+                && values.Any(value => expectedValue.Equals(value, StringComparison.Ordinal));
         }
 
         private static bool EntityMatchesSearchIdentifier(
-            JsonNode? claims,
+            Dictionary<string, List<string?>> claims,
             List<(string Property, string Value)> identifiers,
             string searchProperty,
             out bool conflictingClaim)
@@ -763,7 +1262,7 @@ namespace Jellyfin.Plugin.Allocine
 
             foreach ((string property, string value) in identifiers)
             {
-                if (property == searchProperty || claims?[property] is not JsonArray)
+                if (property == searchProperty || !claims.ContainsKey(property))
                 {
                     continue;
                 }
@@ -778,38 +1277,17 @@ namespace Jellyfin.Plugin.Allocine
             return true;
         }
 
-        private static IEnumerable<string> ClaimValues(JsonNode? claims, string property)
+        private static IEnumerable<string> ClaimValues(Dictionary<string, List<string?>> claims, string property)
         {
-            if (claims?[property] is not JsonArray values)
-            {
-                yield break;
-            }
-
-            foreach (JsonNode? value in values)
-            {
-                string? claimValue = value?["mainsnak"]?["datavalue"]?["value"]?.ToString();
-                if (claimValue != null)
-                {
-                    yield return claimValue;
-                }
-            }
+            return claims.TryGetValue(property, out List<string?>? values)
+                ? values.OfType<string>()
+                : [];
         }
 
-        private static IEnumerable<string> ClaimEntityIds(JsonNode? claims, string property)
+        private static IEnumerable<string> ClaimEntityIds(Dictionary<string, List<string?>> claims, string property)
         {
-            if (claims?[property] is not JsonArray values)
-            {
-                yield break;
-            }
-
-            foreach (JsonNode? value in values)
-            {
-                string? entityId = value?["mainsnak"]?["datavalue"]?["value"]?["id"]?.ToString();
-                if (entityId != null && Regex.IsMatch(entityId, "^Q[1-9][0-9]*$", RegexOptions.CultureInvariant))
-                {
-                    yield return entityId;
-                }
-            }
+            return ClaimValues(claims, property)
+                .Where(entityId => Regex.IsMatch(entityId, "^Q[1-9][0-9]*$", RegexOptions.CultureInvariant));
         }
 
         private static HashSet<string> PreferCanonicalAllocineIds(
@@ -844,5 +1322,13 @@ namespace Jellyfin.Plugin.Allocine
         }
 
         private readonly record struct IdResolution(string? Id, bool IsConflict, bool IsIncomplete = false);
+
+        private sealed record WikidataEntity(string Id, Dictionary<string, List<string?>> Claims);
+
+        private sealed record WikidataLookup(bool IsComplete, IReadOnlyList<WikidataEntity> Entities);
+
+        private sealed record PrefetchedLookup(IReadOnlyList<WikidataEntity> Entities, DateTimeOffset ExpiresAt);
+
+        private sealed record PrefetchedMovieRatings(Dictionary<string, string>? Ratings, DateTimeOffset ExpiresAt);
     }
 }

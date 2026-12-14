@@ -202,7 +202,7 @@ public sealed class AllocineServiceTests
             TextResponse(HttpStatusCode.OK, "token=fcm-token"),
             JsonResponse(
                 HttpStatusCode.OK,
-                """{"data":{"movie":{"stats":{"pressReview":{"score":3.68},"userRating":{"score":4.37}},"flags":{"isIncontestable":true,"isClub300Approved":true,"isClubApproved":{"club300":true}}}}}"""));
+                """{"data":{"movie":{"stats":{"pressReview":{"score":3.68},"userRating":{"score":4.37}},"flags":{"isIncontestable":true,"isClubApproved":{"club300":true},"isLesIndes":true}}}}"""));
         using var httpClient = new HttpClient(handler);
         using var service = new AllocineService(NullLogger<AllocineService>.Instance, httpClient);
 
@@ -219,15 +219,20 @@ public sealed class AllocineServiceTests
         Assert.Equal("4.37", ratings["public"]);
         Assert.Equal("1", ratings["classiques"]);
         Assert.Equal("1", ratings["clubAime"]);
+        // AlloCiné never shows the Les Indés pill next to the Classiques one.
         Assert.Equal("0", ratings["lesIndes"]);
         Assert.Equal("0", ratings["clubScream"]);
         CapturedRequest graphRequest = Assert.Single(handler.Requests, request => request.RequestUri?.Host == "graph.allocine.fr");
         Assert.Contains("isIncontestable", graphRequest.Body, StringComparison.Ordinal);
-        Assert.Contains("isClub300Approved", graphRequest.Body, StringComparison.Ordinal);
         Assert.Contains("isClubApproved", graphRequest.Body, StringComparison.Ordinal);
-        Assert.Contains("isIndelible", graphRequest.Body, StringComparison.Ordinal);
         Assert.Contains("isLesIndes", graphRequest.Body, StringComparison.Ordinal);
-        Assert.Contains("isClubScream", graphRequest.Body, StringComparison.Ordinal);
+
+        // MovieFlags has none of these fields: asking for one fails the whole query validation,
+        // which silently sent every movie to the public page fallback before 0.7.0.
+        Assert.DoesNotContain("isClub300Approved", graphRequest.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("isIndelible", graphRequest.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("isIndependent", graphRequest.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("isClubScream", graphRequest.Body, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -248,7 +253,7 @@ public sealed class AllocineServiceTests
             TextResponse(HttpStatusCode.OK, "token=fcm-token"),
             JsonResponse(
                 HttpStatusCode.OK,
-                """{"data":{"movie":{"stats":{"pressReview":{"score":3.6},"userRating":{"score":3.5}},"flags":{"isIncontestable":false,"isClub300Approved":false,"isIndelible":true,"isClubScream":true}}}}"""));
+                """{"data":{"movie":{"stats":{"pressReview":{"score":3.6},"userRating":{"score":3.5}},"flags":{"isIncontestable":false,"isClubApproved":{"scream":true},"isLesIndes":true}}}}"""));
         using var httpClient = new HttpClient(handler);
         using var service = new AllocineService(NullLogger<AllocineService>.Instance, httpClient);
 

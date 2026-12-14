@@ -19,6 +19,11 @@ namespace Jellyfin.Plugin.Allocine
     /// </summary>
     public sealed class AllocineRefreshTask : IScheduledTask
     {
+        /// <summary>
+        /// Items handled per chunk: identities and ratings of a chunk are prefetched in bulk.
+        /// </summary>
+        internal const int RefreshBatchSize = 50;
+
         private readonly TimeSpan _requestPacing;
         private readonly ILibraryManager _libraryManager;
         private readonly AllocineRatingCacheService _cacheService;
@@ -91,20 +96,68 @@ namespace Jellyfin.Plugin.Allocine
                 Recursive = true,
             }).ToList();
 
-            int completed = 0;
-            int refreshed = 0;
-            int failed = 0;
-            int skipped = 0;
-            foreach (BaseItem item in items)
+            IAllocineBatchProvider? batchProvider = _cacheService.BatchProvider;
+            var counters = new RefreshCounters();
+            foreach (BaseItem[] chunk in items.Chunk(RefreshBatchSize))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!TryCreateScheduledRequest(item, out AllocineRatingsRequest request))
+                var requests = new List<(BaseItem Item, AllocineRatingsRequest Request)>(chunk.Length);
+                foreach (BaseItem item in chunk)
                 {
-                    skipped++;
-                    ReportProgress(progress, ++completed, items.Count);
-                    continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (TryCreateScheduledRequest(item, out AllocineRatingsRequest request))
+                    {
+                        requests.Add((item, request));
+                    }
+                    else
+                    {
+                        counters.Skipped++;
+                        ReportProgress(progress, ++counters.Completed, items.Count);
+                    }
                 }
 
+                if (batchProvider != null)
+                {
+                    await PrefetchIdentitiesAsync(batchProvider, requests, cancellationToken).ConfigureAwait(false);
+                }
+
+                List<DueRefresh> due = await SyncChunkAsync(requests, counters, progress, items.Count, cancellationToken).ConfigureAwait(false);
+                if (batchProvider != null && due.Count > 0)
+                {
+                    await PrefetchRatingsAsync(batchProvider, due, cancellationToken).ConfigureAwait(false);
+                }
+
+                foreach (DueRefresh refresh in due)
+                {
+                    await RefreshDueItemAsync(refresh, batchProvider, counters, cancellationToken).ConfigureAwait(false);
+                    ReportProgress(progress, ++counters.Completed, items.Count);
+                }
+            }
+
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation(
+                    "[Allocine] Scheduled refresh complete: {Refreshed} refreshed, {Failed} failed/backed off, {Skipped} skipped, {Total} examined.",
+                    counters.Refreshed,
+                    counters.Failed,
+                    counters.Skipped,
+                    items.Count);
+            }
+
+            progress.Report(100);
+        }
+
+        private async Task<List<DueRefresh>> SyncChunkAsync(
+            List<(BaseItem Item, AllocineRatingsRequest Request)> requests,
+            RefreshCounters counters,
+            IProgress<double> progress,
+            int total,
+            CancellationToken cancellationToken)
+        {
+            var due = new List<DueRefresh>();
+            foreach ((BaseItem item, AllocineRatingsRequest original) in requests)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                AllocineRatingsRequest request = original;
                 try
                 {
                     bool nativeChanged = await TrySyncNativeIdAsync(item, request, cancellationToken).ConfigureAwait(false);
@@ -119,35 +172,18 @@ namespace Jellyfin.Plugin.Allocine
 
                     if (await _cacheService.NeedsRefreshAsync(request, cancellationToken).ConfigureAwait(false))
                     {
-                        AllocineRefreshOutcome outcome = await _cacheService
-                            .RefreshIfNeededAsync(request, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (outcome.Result == AllocineRefreshResult.Updated)
-                        {
-                            refreshed++;
-                        }
-                        else if (outcome.Result == AllocineRefreshResult.Failed)
-                        {
-                            failed++;
-                        }
-                        else if (!nativeChanged)
-                        {
-                            skipped++;
-                        }
-                        else
-                        {
-                            refreshed++;
-                        }
-
-                        await Task.Delay(_requestPacing, cancellationToken).ConfigureAwait(false);
+                        // Counted and reported once its refresh has run.
+                        due.Add(new DueRefresh(item, request, nativeChanged));
+                        continue;
                     }
-                    else if (nativeChanged)
+
+                    if (nativeChanged)
                     {
-                        refreshed++;
+                        counters.Refreshed++;
                     }
                     else
                     {
-                        skipped++;
+                        counters.Skipped++;
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -156,27 +192,134 @@ namespace Jellyfin.Plugin.Allocine
                 }
                 catch (Exception ex)
                 {
-                    failed++;
-                    if (_logger.IsEnabled(LogLevel.Warning))
+                    counters.Failed++;
+                    LogItemFailure(ex, item);
+                }
+
+                ReportProgress(progress, ++counters.Completed, total);
+            }
+
+            return due;
+        }
+
+        private async Task RefreshDueItemAsync(
+            DueRefresh refresh,
+            IAllocineBatchProvider? batchProvider,
+            RefreshCounters counters,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                long remoteRequestsBefore = batchProvider?.RemoteRequestCount ?? 0;
+                AllocineRefreshOutcome outcome = await _cacheService
+                    .RefreshIfNeededAsync(refresh.Request, cancellationToken)
+                    .ConfigureAwait(false);
+                if (outcome.Result == AllocineRefreshResult.Updated)
+                {
+                    counters.Refreshed++;
+                }
+                else if (outcome.Result == AllocineRefreshResult.Failed)
+                {
+                    counters.Failed++;
+                }
+                else if (!refresh.NativeChanged)
+                {
+                    counters.Skipped++;
+                }
+                else
+                {
+                    counters.Refreshed++;
+                }
+
+                // Answers served from a bulk prefetch made no request, so they need no pacing.
+                if (batchProvider == null || batchProvider.RemoteRequestCount != remoteRequestsBefore)
+                {
+                    await Task.Delay(_requestPacing, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                counters.Failed++;
+                LogItemFailure(ex, refresh.Item);
+            }
+        }
+
+        private async Task PrefetchIdentitiesAsync(
+            IAllocineBatchProvider batchProvider,
+            List<(BaseItem Item, AllocineRatingsRequest Request)> requests,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var candidates = new List<AllocineRatingsRequest>();
+                foreach ((BaseItem _, AllocineRatingsRequest request) in requests)
+                {
+                    if (await _cacheService.MayResolveIdentityRemotelyAsync(request, cancellationToken).ConfigureAwait(false))
                     {
-                        _logger.LogWarning(ex, "[Allocine] Scheduled refresh failed for item {ItemId}; continuing.", item.Id);
+                        candidates.Add(request);
                     }
                 }
 
-                ReportProgress(progress, ++completed, items.Count);
+                if (candidates.Count > 0)
+                {
+                    await batchProvider.PrefetchIdentitiesAsync(candidates, cancellationToken).ConfigureAwait(false);
+                }
             }
-
-            if (_logger.IsEnabled(LogLevel.Information))
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                _logger.LogInformation(
-                    "[Allocine] Scheduled refresh complete: {Refreshed} refreshed, {Failed} failed/backed off, {Skipped} skipped, {Total} examined.",
-                    refreshed,
-                    failed,
-                    skipped,
-                    items.Count);
+                throw;
             }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Allocine] Bulk identity prefetch failed; items will be resolved one by one.");
+            }
+        }
 
-            progress.Report(100);
+        private async Task PrefetchRatingsAsync(
+            IAllocineBatchProvider batchProvider,
+            List<DueRefresh> due,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var known = new List<AllocineRatingsRequest>(due.Count);
+                foreach (DueRefresh refresh in due)
+                {
+                    string? allocineId = await _cacheService
+                        .PeekRatingsAllocineIdAsync(refresh.Request, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (allocineId != null)
+                    {
+                        known.Add(refresh.Request with { AllocineId = allocineId });
+                    }
+                }
+
+                if (known.Count > 0)
+                {
+                    await batchProvider.PrefetchRatingsAsync(known, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Allocine] Bulk ratings prefetch failed; items will be refreshed one by one.");
+            }
+        }
+
+        private void LogItemFailure(Exception ex, BaseItem item)
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(ex, "[Allocine] Scheduled refresh failed for item {ItemId}; continuing.", item.Id);
+            }
         }
 
         internal static bool TryCreateRequest(BaseItem item, out AllocineRatingsRequest request)
@@ -279,6 +422,19 @@ namespace Jellyfin.Plugin.Allocine
         private static void ReportProgress(IProgress<double> progress, int completed, int total)
         {
             progress.Report(total == 0 ? 100 : (double)completed / total * 100);
+        }
+
+        private sealed record DueRefresh(BaseItem Item, AllocineRatingsRequest Request, bool NativeChanged);
+
+        private sealed class RefreshCounters
+        {
+            public int Completed { get; set; }
+
+            public int Refreshed { get; set; }
+
+            public int Failed { get; set; }
+
+            public int Skipped { get; set; }
         }
     }
 }
