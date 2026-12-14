@@ -9,6 +9,14 @@
         "category": "Metadata",
         "versions": [
             {
+                "version": "0.7.0.0",
+                "changelog": "- Scheduled refresh resolves IMDb/TMDb IDs with one Wikidata SPARQL request per 50 items instead of four requests per item.\n- Movie ratings are fetched for 50 movies per aliased AlloCin\u00e9 GraphQL request, and the per-item pacing is skipped for answers already prefetched.\n- Fix the GraphQL ratings query, which asked for flags MovieFlags does not have and silently fell back to the public page for every movie.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/charlesbel/Jellyfin.Plugin.Allocine/releases/download/v0.7.0/Jellyfin.Plugin.Allocine.zip",
+                "checksum": "0c54ffd9244b359acd66516ee2323684",
+                "timestamp": "2026-12-14T00:03:12Z"
+            },
+            {
                 "version": "0.6.2.0",
                 "changelog": "- Load editorial gelules and catalog artwork from jsDelivr, like press and spectator logos.",
                 "targetAbi": "12.0.0.0",
