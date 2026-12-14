@@ -21,13 +21,18 @@ namespace Jellyfin.Plugin.Allocine
         private const string ApplicationVersionName = "9.10.18";
         private const string AndroidVersion = "35";
 
-        private readonly HttpClient _httpClient;
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
         private readonly SemaphoreSlim _refreshLock = new(1, 1);
         private volatile string? _cachedToken;
 
         public AllocineAuthTokenProvider(HttpClient httpClient)
+            : this(httpClient.SendAsync)
         {
-            _httpClient = httpClient;
+        }
+
+        public AllocineAuthTokenProvider(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+        {
+            _send = send;
         }
 
         public void Dispose()
@@ -71,7 +76,7 @@ namespace Jellyfin.Plugin.Allocine
             request.Headers.UserAgent.ParseAdd("Android-GCM/1.5");
             request.Content = new FormUrlEncodedContent(CreateRegistrationFields(credentials));
 
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using HttpResponseMessage response = await _send(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             string content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             const string tokenPrefix = "token=";
@@ -99,7 +104,7 @@ namespace Jellyfin.Plugin.Allocine
             request.Content = new ByteArrayContent(GoogleCheckinCodec.CreateRequest());
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-protobuf");
 
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using HttpResponseMessage response = await _send(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             byte[] content = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
             return GoogleCheckinCodec.ParseResponse(content);

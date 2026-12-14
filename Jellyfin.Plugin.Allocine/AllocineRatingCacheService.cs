@@ -47,6 +47,11 @@ namespace Jellyfin.Plugin.Allocine
         }
 
         /// <summary>
+        /// Gets the provider's bulk capability, when it has one.
+        /// </summary>
+        internal IAllocineBatchProvider? BatchProvider => _provider as IAllocineBatchProvider;
+
+        /// <summary>
         /// Returns any valid cached rating immediately. A remote lookup is performed only when no
         /// displayable rating exists and the retry backoff permits it.
         /// </summary>
@@ -154,6 +159,51 @@ namespace Jellyfin.Plugin.Allocine
             {
                 gate.Release();
             }
+        }
+
+        /// <summary>
+        /// Tells, without any network call, whether resolving this media may need Wikidata: no
+        /// native AlloCiné ID, a stable external ID, and no fresh mapping that settles it.
+        /// </summary>
+        /// <param name="request">The exact media identity.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns><see langword="true"/> when a bulk identity prefetch is worthwhile.</returns>
+        internal async Task<bool> MayResolveIdentityRemotelyAsync(
+            AllocineRatingsRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (AllocineProviderNames.IsValidId(request.AllocineId)
+                || (string.IsNullOrWhiteSpace(request.ImdbId) && string.IsNullOrWhiteSpace(request.TmdbId)))
+            {
+                return false;
+            }
+
+            AllocineMappingEntry? mapping = await TryReadMappingAsync(request, cancellationToken).ConfigureAwait(false);
+            return !IsFreshMapping(mapping, request) || mapping!.Source == AllocineResolutionSource.Unknown;
+        }
+
+        /// <summary>
+        /// Predicts, without any network call, which AlloCiné ID a refresh will fetch ratings for.
+        /// A wrong or missing guess only costs a prefetch slot: refreshes still resolve the ID themselves.
+        /// </summary>
+        /// <param name="request">The exact media identity.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The expected AlloCiné ID, or <see langword="null"/>.</returns>
+        internal async Task<string?> PeekRatingsAllocineIdAsync(
+            AllocineRatingsRequest request,
+            CancellationToken cancellationToken)
+        {
+            request = await BindKnownAllocineIdAsync(request, cancellationToken).ConfigureAwait(false);
+            if (AllocineProviderNames.IsValidId(request.AllocineId))
+            {
+                return request.AllocineId;
+            }
+
+            AllocineResolvedIdentity? prefetched = BatchProvider?.TryResolvePrefetchedIdentity(request);
+            return prefetched is { Source: AllocineResolutionSource.ExactIdentifiers }
+                && AllocineProviderNames.IsValidId(prefetched.AllocineId)
+                ? prefetched.AllocineId
+                : null;
         }
 
         internal static TimeSpan FreshnessFor(AllocineRatingsRequest request, DateTimeOffset now)
