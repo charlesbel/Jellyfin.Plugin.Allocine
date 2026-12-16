@@ -1,13 +1,21 @@
 [
     {
         "guid": "93a5b760-3774-43b3-8d99-09a473434680",
-        "name": "Allocin\u00e9 Ratings",
+        "name": "Allocine Ratings",
         "imageUrl": "https://cdn.jsdelivr.net/gh/charlesbel/Jellyfin.Plugin.Allocine@master/img/allocine-plugin-logo.png",
         "description": "Displays press and spectator ratings from Allocin\u00e9 on movie and series detail pages, plus the Classiques, Le club Aime, Les Ind\u00e9s, and Club Scream editorial badges.\n",
         "overview": "Ratings from Allocin\u00e9 for Jellyfin.",
         "owner": "charlesbel",
         "category": "Metadata",
         "versions": [
+            {
+                "version": "0.8.1.0",
+                "changelog": "- Fix updates that left the previous version installed and loaded next to the new one, which could hide new settings such as \"Exclure les biblioth\u00e8ques\".",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/charlesbel/Jellyfin.Plugin.Allocine/releases/download/v0.8.1/Jellyfin.Plugin.Allocine.zip",
+                "checksum": "764fe4b70e421457b77d6ca70066517c",
+                "timestamp": "2026-12-16T14:21:53Z"
+            },
             {
                 "version": "0.8.0.0",
                 "changelog": "- New setting \"Exclure les biblioth\u00e8ques\": the plugin ignores the chosen libraries. Their titles are never sent to AlloCin\u00e9 or Wikidata, and their items get no score, badge, or ID.",
