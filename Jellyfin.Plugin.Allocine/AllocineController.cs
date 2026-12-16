@@ -20,6 +20,7 @@ namespace Jellyfin.Plugin.Allocine
         private readonly AllocineRatingCacheService _ratingCacheService;
         private readonly ILibraryManager _libraryManager;
         private readonly IUserManager _userManager;
+        private readonly PluginConfiguration? _configuration;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="AllocineController"/> class.
@@ -31,11 +32,24 @@ namespace Jellyfin.Plugin.Allocine
             AllocineRatingCacheService ratingCacheService,
             ILibraryManager libraryManager,
             IUserManager userManager)
+            : this(ratingCacheService, libraryManager, userManager, null)
+        {
+        }
+
+        internal AllocineController(
+            AllocineRatingCacheService ratingCacheService,
+            ILibraryManager libraryManager,
+            IUserManager userManager,
+            PluginConfiguration? configuration)
         {
             _ratingCacheService = ratingCacheService;
             _libraryManager = libraryManager;
             _userManager = userManager;
+            _configuration = configuration;
         }
+
+        private PluginConfiguration Configuration =>
+            _configuration ?? Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
         /// <summary>
         /// Serves the embedded JavaScript file.
@@ -115,7 +129,9 @@ namespace Jellyfin.Plugin.Allocine
             }
 
             BaseItem? item = _libraryManager.GetItemById<BaseItem>(itemId, currentUser);
-            if (item == null || !AllocineRefreshTask.TryCreateRequest(item, out AllocineRatingsRequest request))
+            if (item == null
+                || !AllocineRefreshTask.TryCreateRequest(item, out AllocineRatingsRequest request)
+                || AllocineLibraryExclusion.IsExcluded(_libraryManager, Configuration, item))
             {
                 return NotFound(new { message = "Supported Jellyfin media item not found" });
             }

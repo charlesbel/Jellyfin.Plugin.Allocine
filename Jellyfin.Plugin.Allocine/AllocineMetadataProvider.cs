@@ -18,6 +18,7 @@ namespace Jellyfin.Plugin.Allocine
     {
         private readonly AllocineRatingCacheService _cache;
         private readonly AllocineRatingStore _store;
+        private readonly ILibraryManager _libraryManager;
         private readonly ILogger<AllocineMetadataProvider> _logger;
         private readonly PluginConfiguration? _configuration;
 
@@ -27,13 +28,15 @@ namespace Jellyfin.Plugin.Allocine
         /// <param name="cache">The coalescing rating cache shared with the scheduled task.</param>
         /// <param name="mapping">The exact identity resolver used by the cache.</param>
         /// <param name="store">The private plugin store used for provenance.</param>
+        /// <param name="libraryManager">Jellyfin's supported library abstraction.</param>
         /// <param name="logger">The logger.</param>
         public AllocineMetadataProvider(
             AllocineRatingCacheService cache,
             IAllocineMappingProvider mapping,
             AllocineRatingStore store,
+            ILibraryManager libraryManager,
             ILogger<AllocineMetadataProvider> logger)
-            : this(cache, mapping, store, logger, null)
+            : this(cache, mapping, store, libraryManager, logger, null)
         {
         }
 
@@ -41,12 +44,14 @@ namespace Jellyfin.Plugin.Allocine
             AllocineRatingCacheService cache,
             IAllocineMappingProvider mapping,
             AllocineRatingStore store,
+            ILibraryManager libraryManager,
             ILogger<AllocineMetadataProvider> logger,
             PluginConfiguration? configuration)
         {
             ArgumentNullException.ThrowIfNull(mapping);
             _cache = cache;
             _store = store;
+            _libraryManager = libraryManager;
             _logger = logger;
             _configuration = configuration;
         }
@@ -82,7 +87,8 @@ namespace Jellyfin.Plugin.Allocine
         private async Task<ItemUpdateType> FetchCoreAsync(BaseItem item, CancellationToken cancellationToken)
         {
             if (item.IsLocked
-                || !AllocineRefreshTask.TryCreateRequest(item, out AllocineRatingsRequest request))
+                || !AllocineRefreshTask.TryCreateRequest(item, out AllocineRatingsRequest request)
+                || AllocineLibraryExclusion.IsExcluded(_libraryManager, Configuration, item))
             {
                 return ItemUpdateType.None;
             }

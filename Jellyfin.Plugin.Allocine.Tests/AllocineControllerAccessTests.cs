@@ -55,6 +55,29 @@ public sealed class AllocineControllerAccessTests : IDisposable
     }
 
     [Fact]
+    public async Task ItemFromAnExcludedLibraryIsNotFound()
+    {
+        Guid userId = Guid.NewGuid();
+        var user = new User("viewer", "auth", "reset") { Id = userId };
+        var movie = new Movie { Id = Guid.NewGuid(), Name = "Private", OriginalTitle = "Private", ProductionYear = 2024 };
+        var library = new Folder { Id = Guid.NewGuid() };
+        var userManager = new Mock<IUserManager>();
+        userManager.Setup(manager => manager.GetUserById(userId)).Returns(user);
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(manager => manager.GetItemById<BaseItem>(movie.Id, user)).Returns(movie);
+        libraryManager.Setup(manager => manager.GetCollectionFolders(movie)).Returns([library]);
+        AllocineController controller = CreateController(
+            libraryManager.Object,
+            userManager.Object,
+            userId,
+            new PluginConfiguration { ExcludedLibraryIds = [library.Id.ToString("N")] });
+
+        ActionResult<object> result = await controller.GetRatings(movie.Id, CancellationToken.None);
+
+        Assert.IsType<NotFoundObjectResult>(result.Result);
+    }
+
+    [Fact]
     public void BadgeEndpointServesEmbeddedSvgAndRejectsUnknownNames()
     {
         AllocineController controller = CreateController(
@@ -111,14 +134,15 @@ public sealed class AllocineControllerAccessTests : IDisposable
     private AllocineController CreateController(
         ILibraryManager libraryManager,
         IUserManager userManager,
-        Guid? userId)
+        Guid? userId,
+        PluginConfiguration? configuration = null)
     {
         var store = new AllocineRatingStore(Path.Combine(_directory, "ratings.db"), NullLogger<AllocineRatingStore>.Instance);
         var cache = new AllocineRatingCacheService(
             store,
             new FixedProvider(),
             NullLogger<AllocineRatingCacheService>.Instance);
-        var controller = new AllocineController(cache, libraryManager, userManager);
+        var controller = new AllocineController(cache, libraryManager, userManager, configuration);
         IEnumerable<Claim> claims = userId.HasValue
             ? new[] { new Claim("Jellyfin-UserId", userId.Value.ToString("N")) }
             : new[] { new Claim(ClaimTypes.Role, "Administrator") };

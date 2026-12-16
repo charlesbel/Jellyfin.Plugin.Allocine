@@ -118,6 +118,53 @@ public sealed class AllocineRefreshTaskTests
     }
 
     [Fact]
+    public async Task ScheduledRunSkipsExcludedLibraries()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"allocine-task-excluded-{Guid.NewGuid():N}");
+        try
+        {
+            static Movie Create(string name, string imdbId)
+            {
+                var movie = new Movie { Id = Guid.NewGuid(), Name = name, OriginalTitle = name, ProductionYear = DateTimeOffset.UtcNow.Year };
+                movie.SetProviderId(MetadataProvider.Imdb, imdbId);
+                return movie;
+            }
+
+            Movie visible = Create("Visible", "tt1234567");
+            Movie ignored = Create("Ignored", "tt7654321");
+            Movie shared = Create("In both", "tt1111111");
+            var films = new Folder { Id = Guid.NewGuid() };
+            var secret = new Folder { Id = Guid.NewGuid() };
+            var library = new Mock<ILibraryManager>();
+            library.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>()))
+                .Returns(new List<BaseItem> { visible, ignored, shared });
+            library.Setup(manager => manager.GetCollectionFolders(visible)).Returns([films]);
+            library.Setup(manager => manager.GetCollectionFolders(ignored)).Returns([secret]);
+            library.Setup(manager => manager.GetCollectionFolders(shared)).Returns([films, secret]);
+            var provider = new CountingProvider();
+            var store = new AllocineRatingStore(Path.Combine(directory, "ratings.db"), NullLogger<AllocineRatingStore>.Instance);
+            var cache = new AllocineRatingCacheService(store, provider, NullLogger<AllocineRatingCacheService>.Instance);
+            var task = new AllocineRefreshTask(
+                library.Object,
+                cache,
+                NullLogger<AllocineRefreshTask>.Instance,
+                TimeSpan.Zero,
+                new PluginConfiguration { ExcludedLibraryIds = [secret.Id.ToString("N")] });
+
+            await task.ExecuteAsync(new Progress<double>(), CancellationToken.None);
+
+            Assert.Equal(1, provider.Calls);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task ScheduledRunWritesMissingNativeIdFromAFreshExactMappingWithoutRefreshingRatings()
     {
         string directory = Path.Combine(Path.GetTempPath(), $"allocine-task-native-{Guid.NewGuid():N}");

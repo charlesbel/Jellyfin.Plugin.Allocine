@@ -22,6 +22,15 @@
                             remplacent pas les notes Jellyfin.
                         </div>
                     </div>
+                    <div class="verticalSection">
+                        <h3 class="checkboxListLabel">Exclure les bibliothèques</h3>
+                        <div id="excludedLibraries" class="checkboxList paperList checkboxList-paperList"></div>
+                        <div class="fieldDescription">
+                            Le plugin ignore les bibliothèques cochées : leurs titres ne sont jamais envoyés à
+                            AlloCiné ni à Wikidata, et leurs fiches ne reçoivent ni note, ni badge, ni identifiant.
+                        </div>
+                    </div>
+                    <br />
                     <div>
                         <button is="emby-button" type="submit" class="raised button-submit block emby-button">
                             <span>Enregistrer</span>
@@ -35,11 +44,48 @@
                 pluginUniqueId: '93a5b760-3774-43b3-8d99-09a473434680'
             };
 
+            // Jellyfin writes the same identifier with or without dashes.
+            function normalizeId(id) {
+                return String(id || '').replace(/-/g, '').toLowerCase();
+            }
+
+            function showLibraries(libraries, excludedIds) {
+                var excluded = (excludedIds || []).map(normalizeId);
+                var list = document.querySelector('#excludedLibraries');
+                list.textContent = '';
+                libraries.filter(function (library) {
+                    // Only these libraries can hold the movies and series the plugin rates.
+                    return ['movies', 'tvshows', 'mixed', ''].indexOf(library.CollectionType || '') !== -1;
+                }).forEach(function (library) {
+                    var label = document.createElement('label');
+                    label.className = 'emby-checkbox-label';
+                    label.innerHTML = '<input class="chkExcludedLibrary" type="checkbox" is="emby-checkbox" /><span></span>';
+                    var box = label.querySelector('input');
+                    box.dataset.id = normalizeId(library.ItemId);
+                    box.checked = excluded.indexOf(box.dataset.id) !== -1;
+                    label.querySelector('span').textContent = library.Name;
+                    list.appendChild(label);
+                });
+            }
+
+            function readExcludedLibraries(previousIds) {
+                var boxes = Array.prototype.slice.call(document.querySelectorAll('.chkExcludedLibrary'));
+                var shown = boxes.map(function (box) { return box.dataset.id; });
+                // An excluded library that is not listed right now stays excluded.
+                var hidden = (previousIds || []).map(normalizeId).filter(function (id) { return shown.indexOf(id) === -1; });
+                return hidden.concat(boxes.filter(function (box) { return box.checked; }).map(function (box) { return box.dataset.id; }));
+            }
+
             document.querySelector('#AllocineConfigPage')
                 .addEventListener('pageshow', function () {
                     Dashboard.showLoadingMsg();
-                    ApiClient.getPluginConfiguration(AllocineConfig.pluginUniqueId).then(function (config) {
-                        document.querySelector('#chkWriteNativeAllocineIds').checked = config.WriteNativeAllocineIds !== false;
+                    Promise.all([
+                        ApiClient.getPluginConfiguration(AllocineConfig.pluginUniqueId),
+                        ApiClient.getJSON(ApiClient.getUrl('Library/VirtualFolders'))
+                    ]).then(function (results) {
+                        document.querySelector('#chkWriteNativeAllocineIds').checked = results[0].WriteNativeAllocineIds !== false;
+                        showLibraries(results[1], results[0].ExcludedLibraryIds);
+                    }).finally(function () {
                         Dashboard.hideLoadingMsg();
                     });
                 });
@@ -49,6 +95,7 @@
                     Dashboard.showLoadingMsg();
                     ApiClient.getPluginConfiguration(AllocineConfig.pluginUniqueId).then(function (config) {
                         config.WriteNativeAllocineIds = document.querySelector('#chkWriteNativeAllocineIds').checked;
+                        config.ExcludedLibraryIds = readExcludedLibraries(config.ExcludedLibraryIds);
                         ApiClient.updatePluginConfiguration(AllocineConfig.pluginUniqueId, config).then(function (result) {
                             Dashboard.processPluginConfigurationUpdateResult(result);
                         });

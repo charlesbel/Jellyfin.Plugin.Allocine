@@ -104,7 +104,8 @@ namespace Jellyfin.Plugin.Allocine
                 foreach (BaseItem item in chunk)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (TryCreateScheduledRequest(item, out AllocineRatingsRequest request))
+                    if (TryCreateScheduledRequest(item, out AllocineRatingsRequest request)
+                        && !AllocineLibraryExclusion.IsExcluded(_libraryManager, Configuration, item))
                     {
                         requests.Add((item, request));
                     }

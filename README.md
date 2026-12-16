@@ -34,6 +34,7 @@ AlloCiné scores stay as their own badges. They do not replace Jellyfin, Rotten 
 -   **Optional AlloCiné ID and link** on movies and series. That ID is the source of truth for the scores.
 -   **Never overwrites an ID already on the item.** Change it and refresh metadata to update the scores.
 -   **Movies and series** detail pages.
+-   **Excluded libraries.** Pick the libraries to ignore in the plugin settings: their titles are never sent to AlloCiné or Wikidata, and their items get no score, badge, or ID.
 -   **Light on remote services.** The nightly refresh resolves and rates a whole library in bulk: one Wikidata query and one AlloCiné request per 50 items.
 
 ---

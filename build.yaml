@@ -2,7 +2,7 @@
 name: "Allociné Ratings"
 guid: "93a5b760-3774-43b3-8d99-09a473434680"
 imageUrl: "https://cdn.jsdelivr.net/gh/charlesbel/Jellyfin.Plugin.Allocine@master/img/allocine-plugin-logo.png"
-version: "0.7.0.0"
+version: "0.8.0.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 overview: "Ratings from Allociné for Jellyfin."
@@ -15,6 +15,4 @@ owner: "charlesbel"
 artifacts:
   - "Jellyfin.Plugin.Allocine.dll"
 changelog: |-
-  - Scheduled refresh resolves IMDb/TMDb IDs with one Wikidata SPARQL request per 50 items instead of four requests per item.
-  - Movie ratings are fetched for 50 movies per aliased AlloCiné GraphQL request, and the per-item pacing is skipped for answers already prefetched.
-  - Fix the GraphQL ratings query, which asked for flags MovieFlags does not have and silently fell back to the public page for every movie.
+  - New setting "Exclure les bibliothèques": the plugin ignores the chosen libraries. Their titles are never sent to AlloCiné or Wikidata, and their items get no score, badge, or ID.
