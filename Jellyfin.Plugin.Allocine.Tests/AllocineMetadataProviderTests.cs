@@ -48,6 +48,31 @@ public sealed class AllocineMetadataProviderTests : IDisposable
         Assert.Equal(0, mapping.FallbackCalls);
     }
 
+    [Theory]
+    [InlineData("N", true)]
+    [InlineData("D", true)]
+    [InlineData(null, false)]
+    public async Task MetadataRefreshNeverLooksUpAnItemFromAnExcludedLibrary(string? idFormat, bool excluded)
+    {
+        var movie = Movie("tt1234567", "123");
+        var library = new Folder { Id = Guid.NewGuid() };
+        var libraryManager = new Mock<ILibraryManager>();
+        libraryManager.Setup(manager => manager.GetCollectionFolders(movie)).Returns([library]);
+        RecordingMappingProvider mapping = Exact("190918");
+        AllocineMetadataProvider provider = CreateProvider(
+            mapping,
+            new PluginConfiguration { ExcludedLibraryIds = [(excluded ? library.Id : Guid.NewGuid()).ToString(idFormat), "not-an-id"] },
+            libraryManager: libraryManager.Object);
+
+        ItemUpdateType update = await provider.FetchAsync(movie, Options(), CancellationToken.None);
+
+        Assert.Equal(excluded ? ItemUpdateType.None : ItemUpdateType.MetadataImport, update);
+        Assert.Equal(excluded ? null : "190918", movie.GetProviderId(AllocineProviderNames.Key));
+        Assert.Equal(excluded ? 0 : 1, mapping.ExactCalls);
+        Assert.Equal(0, mapping.FallbackCalls);
+        Assert.Equal(excluded ? 0 : 1, mapping.RatingCalls);
+    }
+
     [Fact]
     public async Task UnchangedNativeIdDoesNotUpdateTheItemOrRepeatExactResolution()
     {
@@ -386,7 +411,8 @@ public sealed class AllocineMetadataProviderTests : IDisposable
         RecordingMappingProvider mapping,
         PluginConfiguration? configuration = null,
         AllocineRatingStore? store = null,
-        AllocineMetadataProvider? reuseStoreFrom = null)
+        AllocineMetadataProvider? reuseStoreFrom = null,
+        ILibraryManager? libraryManager = null)
     {
         store ??= reuseStoreFrom?.Store
             ?? new AllocineRatingStore(Path.Combine(_directory, "ratings.db"), NullLogger<AllocineRatingStore>.Instance);
@@ -395,6 +421,7 @@ public sealed class AllocineMetadataProviderTests : IDisposable
             cache,
             mapping,
             store,
+            libraryManager ?? Mock.Of<ILibraryManager>(),
             NullLogger<AllocineMetadataProvider>.Instance,
             configuration ?? new PluginConfiguration());
     }
